@@ -408,7 +408,7 @@ class ObjectAwareCrossAttention(nn.Module):
         self.self_attn_norm = normalization(channels)
         self.self_attn_qkv = conv_nd(1, channels, 3 * channels, 1)
         self.self_attn = QKVAttentionLegacy(self.num_heads)
-        self.self_attn_positional_embedding = nn.Parameter(th.randn(channels // self.num_heads, resolution ** 2) / channels ** 0.5)
+        # self.self_attn_positional_embedding = nn.Parameter(th.randn(channels // self.num_heads, resolution ** 2) / channels ** 0.5)
         self.self_attn_proj_out = zero_module(conv_nd(1, channels, channels, 1))
 
 
@@ -451,7 +451,7 @@ class ObjectAwareCrossAttention(nn.Module):
         # self-attention sub-layer: image patches attending only to each other, before the cross-attention
         # to layout objects below. See __init__ for why proj_out is zero-initialized.
         self_attn_qkv = self.self_attn_qkv(self.self_attn_norm(x))  # N x 3C x L1
-        x = x + self.self_attn_proj_out(self.self_attn(self_attn_qkv, positional_embedding=self.self_attn_positional_embedding))
+        x = x + self.self_attn_proj_out(self.self_attn(self_attn_qkv))#, positional_embedding=self.self_attn_positional_embedding))
 
         #C: channels, L1: output_dim, L2: num_layouts
         qkv = self.qkv_projector(self.norm_for_qkv(x))  # N x 3C x L1, L1=H*W
@@ -543,19 +543,12 @@ class ObjectAwareCrossAttention(nn.Module):
 
         #additional output for object attention weights at image_size resolution
         obj_attn_weights = attn_output_weights.reshape(bs, self.num_heads, L1, L1 + L2)
-        obj_only = obj_attn_weights[:, :, :, L1:]  # (N, num_heads, L1, L2), unnormalized slice of the softmax
-
-        # Entropy-weighted head aggregation, replacing the uniform mean over heads: renormalize each head's
-        # object-token slice to a proper per-pixel distribution over the L2 objects, then weight heads by
-        # their inverse entropy (softmax(-entropy) over heads) so heads whose attention is confidently
-        # concentrated on one object contribute more than heads that spread attention diffusely across
-        # objects. This keeps the same (N, L1, L2) output the rest of the network expects.
-        obj_probs = obj_only / obj_only.sum(dim=-1, keepdim=True).clamp_min(1e-8)  # (N, num_heads, L1, L2)
-        obj_entropy = -(obj_probs * torch.log(obj_probs.clamp_min(1e-8))).sum(dim=-1)  # (N, num_heads, L1)
-        head_weights = torch.softmax(-obj_entropy, dim=1).unsqueeze(-1)  # (N, num_heads, L1, 1), sums to 1 over heads
-        obj_attn_weights = (obj_only * head_weights).sum(dim=1).transpose(1, 2).reshape(bs*L2, *spatial)  # (N, L1, L2)
+        obj_attn_weights = torch.mean(obj_attn_weights[:,:,:,L1:], dim=1).transpose(1, 2).reshape(bs*L2, *spatial)  # (N, L1, L1+L2)
         obj_attn_weights = torch.kron(obj_attn_weights.contiguous(), self.ones_kernel.to(obj_attn_weights.device).type(obj_attn_weights.dtype)).reshape(bs, L2, self.image_size**2)  # (N, L1+img_size_scale_factor-1, L1+img_size_scale_factor-1)
-        obj_attn_weights = obj_attn_weights.transpose(1, 2).view(bs, self.image_size**2, L2)  # (N, L1+img_size_scale_factor-1, L1+img_size_scale_factor-1)
+        obj_attn_weights = obj_attn_weights.reshape(bs, L2, self.image_size, self.image_size)  # (N, L1+img_size_scale_factor-1, L1+img_size_scale_factor-1)
+
+        # obj_attn_weights = attn_output_weights.reshape(bs, self.num_heads, L1, L1 + L2)
+        # obj_attn_weights = torch.mean(obj_attn_weights[:, :, :, L1:], dim=1).transpose(1,2).reshape(bs, L2, *spatial)  # (B, L2 (=4), H, W)
 
         #
         h = self.proj_out(attn_output)
@@ -1315,57 +1308,57 @@ class LayoutDiffusionUNetModel(nn.Module):
         
         # x = torch.concat([x, bkg_image], dim=1)
         
-        # if mode == 'train':
-        #     bkg_image = bkg_image*(1-bbox_hard_mask)
-        #     x = torch.concat([x, bkg_image], dim=1) #concatenate whole bkg_image with noise x_t as input of unet (7 channels)
+        if mode == 'train':
+            bkg_image = bkg_image*(1-bbox_hard_mask)
+            x = torch.concat([x, bkg_image], dim=1) #concatenate whole bkg_image with noise x_t as input of unet (7 channels)
 
-        #     # #7-channel input
-        #     # mask = bbox_hard_mask.to(x.device).type(x.dtype)
-        #     # x = torch.concat([x[:,0:3]*mask +rgb_bkg_t*(1-mask), x[:,3:4]], dim=1)
-        #     # x = torch.concat([x, bkg_image], dim=1) #concatenate rgb_bkg (masked by bbox_hard_mask) with noised image as input of unet (7 channels)        
+            # #7-channel input
+            # mask = bbox_hard_mask.to(x.device).type(x.dtype)
+            # x = torch.concat([x[:,0:3]*mask +rgb_bkg_t*(1-mask), x[:,3:4]], dim=1)
+            # x = torch.concat([x, bkg_image], dim=1) #concatenate rgb_bkg (masked by bbox_hard_mask) with noised image as input of unet (7 channels)        
 
-        #     # #4-channel input
-        #     # mask = bbox_hard_mask.to(x.device).type(x.dtype)
-        #     # x = torch.concat([x[:,0:3]*mask + bkg_image*(1-mask), x[:,3:4]], dim=1) #concatenate rgb_bkg (masked by bbox_hard_mask) with noised nir channel as input of unet (4 channels)
+            # #4-channel input
+            # mask = bbox_hard_mask.to(x.device).type(x.dtype)
+            # x = torch.concat([x[:,0:3]*mask + bkg_image*(1-mask), x[:,3:4]], dim=1) #concatenate rgb_bkg (masked by bbox_hard_mask) with noised nir channel as input of unet (4 channels)
 
-        #     pass
-        # elif mode == 'val':
-        #     # #method 1: linear interpolation
-        #     # x_rgb_mix = (rgb_bkg_t[0,0:3]*th.sqrt(rgb_frg_mix_ratio) + x[:,0:3]*th.sqrt(1-rgb_frg_mix_ratio))*bbox_hard_mask + x[:,0:3]*(1-bbox_hard_mask)
+            pass
+        elif mode == 'val':
+            # #method 1: linear interpolation
+            # x_rgb_mix = (rgb_bkg_t[0,0:3]*th.sqrt(rgb_frg_mix_ratio) + x[:,0:3]*th.sqrt(1-rgb_frg_mix_ratio))*bbox_hard_mask + x[:,0:3]*(1-bbox_hard_mask)
 
-        #     # # #method 2: slerp
-        #     # # x_rgb_frg_mix = self.slerp(rgb_bkg_t[:,0:3]*bbox_hard_mask, x[:,0:3]*bbox_hard_mask, rgb_frg_mix_ratio) 
-        #     # # x_rgb_mix = x_rgb_frg_mix*bbox_hard_mask + rgb_bkg_t[:,0:3]*(1-bbox_hard_mask) 
+            # # #method 2: slerp
+            # # x_rgb_frg_mix = self.slerp(rgb_bkg_t[:,0:3]*bbox_hard_mask, x[:,0:3]*bbox_hard_mask, rgb_frg_mix_ratio) 
+            # # x_rgb_mix = x_rgb_frg_mix*bbox_hard_mask + rgb_bkg_t[:,0:3]*(1-bbox_hard_mask) 
             
-        #     # x = torch.concat([x_rgb_mix, x[:,3:4]], dim=1) #concatenate mixed rgb with nir channel
-        #     #concatenate whole bkg_image with noise x_t as input of unet (7 channels)
+            # x = torch.concat([x_rgb_mix, x[:,3:4]], dim=1) #concatenate mixed rgb with nir channel
+            #concatenate whole bkg_image with noise x_t as input of unet (7 channels)
             
-        #     # bkg_image = bkg_image*(1-bbox_hard_mask)
-        #     # x = torch.concat([x, bkg_image], dim=1)
+            # bkg_image = bkg_image*(1-bbox_hard_mask)
+            # x = torch.concat([x, bkg_image], dim=1)
             
-        #     if rgb_frg_mix_ratio is None:
-        #         rgb_frg_mix_ratio = torch.tensor(0.00).cuda()
+            if rgb_frg_mix_ratio is None:
+                rgb_frg_mix_ratio = torch.tensor(0.00).cuda()
             
-        #     bkg_image = bkg_image*(1-bbox_hard_mask)
-        #     mask = bbox_soft_mask.to(x.device).type(x.dtype)
+            bkg_image = bkg_image*(1-bbox_hard_mask)
+            mask = bbox_soft_mask.to(x.device).type(x.dtype)
 
-        #     # tmp = mask == 1.
-        #     # mask = torch.where(tmp, 0.95 , mask)  #soft mask for rgb channel, hard mask for nir channel
+            # tmp = mask == 1.
+            # mask = torch.where(tmp, 0.95 , mask)  #soft mask for rgb channel, hard mask for nir channel
 
-        #     x = torch.concat([x[:,0:3]*mask + rgb_bkg_t[0,0:3]*(1-mask), x[:,3:4]], dim=1) #concatenate mixed rgb with nir channel
-        #     x = torch.concat([x, bkg_image], dim=1) #concatenate
+            x = torch.concat([x[:,0:3]*mask + rgb_bkg_t[0,0:3]*(1-mask), x[:,3:4]], dim=1) #concatenate mixed rgb with nir channel
+            x = torch.concat([x, bkg_image], dim=1) #concatenate
 
-        #     # x = torch.concat([(x[:,0:3]*th.sqrt(1-rgb_frg_mix_ratio)+rgb_bkg_t[0,0:3]*th.sqrt(rgb_frg_mix_ratio))*mask + bkg_image*(1-mask), x[:,3:4]], dim=1)
+            # x = torch.concat([(x[:,0:3]*th.sqrt(1-rgb_frg_mix_ratio)+rgb_bkg_t[0,0:3]*th.sqrt(rgb_frg_mix_ratio))*mask + bkg_image*(1-mask), x[:,3:4]], dim=1)
             
-        #     # mask = bbox_hard_mask.to(x.device).type(x.dtype)
-        #     # x = torch.concat([x[:,0:3]*mask +rgb_bkg_t*(1-mask), x[:,3:4]], dim=1)
-        #     # x = torch.concat([x, bkg_image], dim=1)
+            # mask = bbox_hard_mask.to(x.device).type(x.dtype)
+            # x = torch.concat([x[:,0:3]*mask +rgb_bkg_t*(1-mask), x[:,3:4]], dim=1)
+            # x = torch.concat([x, bkg_image], dim=1)
             
 
-        #     # print("running mode: {}".format(mode))
-        #     pass
-        # else:
-        #     raise NotImplementedError('unknown mode: {}'.format(mode))
+            # print("running mode: {}".format(mode))
+            pass
+        else:
+            raise NotImplementedError('unknown mode: {}'.format(mode))
 
         bg_x = torch.concat([bkg_image*(1-bbox_hard_mask), bbox_hard_mask], dim=1)
 
@@ -1420,19 +1413,19 @@ class LayoutDiffusionUNetModel(nn.Module):
 
         # h = th.cat([rgb_h[:,0:3], nir_h[:,0:1], rgb_h[:,3:6], nir_h[:,1:2]], dim=1)  #concatenate 4c-mean & 4c-variance
 
-        # background side branch: run once, cache one zero-conv-projected feature map per main input_block
-        bg_h = bg_x.type(self.dtype)
-        bg_features = []
-        for bg_module, zero_conv in zip(self.bg_input_blocks, self.bg_zero_convs):
-            bg_h, _, _ = bg_module(bg_h, emb)
-            bg_features.append(zero_conv(bg_h))
+        # # background side branch: run once, cache one zero-conv-projected feature map per main input_block
+        # bg_h = bg_x.type(self.dtype)
+        # bg_features = []
+        # for bg_module, zero_conv in zip(self.bg_input_blocks, self.bg_zero_convs):
+        #     bg_h, _, _ = bg_module(bg_h, emb)
+        #     bg_features.append(zero_conv(bg_h))
 
         h = x.type(self.dtype)
         #encoder
         for i, module in enumerate(self.input_blocks):
             h, obj_attn_weights, extra_output = module(h, emb, layout_outputs)
-            if i>=3:
-                h = h + bg_features[i]  # hierarchical background injection, see bg_input_blocks in __init__
+            # if i>=3:
+            #     h = h + bg_features[i]  # hierarchical background injection, see bg_input_blocks in __init__
             if extra_output is not None:
                 extra_outputs.append(extra_output)
             if obj_attn_weights is not None:
@@ -1453,9 +1446,10 @@ class LayoutDiffusionUNetModel(nn.Module):
             if extra_output is not None:
                 extra_outputs.append(extra_output)
 
-        layout_outputs['all_obj_attn_weights'] = all_obj_attn_weights
-        h, attn_soft_masks, extra_output = self.pixel_attn_block(h, emb, layout_outputs)
-
+        # layout_outputs['all_obj_attn_weights'] = all_obj_attn_weights
+        # h, attn_soft_masks, extra_output = self.pixel_attn_block(h, emb, layout_outputs)
+        attn_soft_masks = all_obj_attn_weights[-1]
+        
         h = h.type(x.dtype)
         h = self.out(h)
 

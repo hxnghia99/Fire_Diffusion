@@ -165,7 +165,7 @@ def main():
             progress=True,
         )
 
-        nir_exist_flag = False
+        nir_exist_flag = True
 
         mask = cond['bbox_soft_mask']
         if nir_exist_flag:
@@ -183,7 +183,7 @@ def main():
         # seg_hard_mask = (fake_nir_fire_img>100).astype(np.uint8)
         # cv2.imwrite("./outputs/images/{}_seg_mask.png".format(i),seg_hard_mask)
 
-        for t in range(0,899, 100):
+        for t in range(0,99, 100):
             seg_hard_mask = np.array(rgbnir_pred_data[0]['seg_hard_mask']['seg_hard_mask{}'.format(t)][0].cpu().permute(1,2,0) * 255, dtype=np.uint8)
             seg_hard_mask = np.repeat(seg_hard_mask, repeats=3, axis=2)
             cv2.imwrite("./outputs/images/{}_seg_mask{}.png".format(i,t),seg_hard_mask)
