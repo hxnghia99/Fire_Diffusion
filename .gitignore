@@ -9,6 +9,7 @@ pretrained_models
 DATASET_SETUP.md
 outputs
 **/__pycache__/
+fid_compute
 
 temp.py
 temp
