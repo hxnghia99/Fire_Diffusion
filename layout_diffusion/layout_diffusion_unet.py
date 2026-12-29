@@ -1,6 +1,9 @@
 from abc import abstractmethod
 
 import math
+from collections import defaultdict
+from typing import Dict, List, Optional, Tuple
+
 
 import numpy as np
 import torch
@@ -73,7 +76,7 @@ class TimestepEmbedSequential(nn.Sequential, TimestepBlock):
         for layer in self:
             if isinstance(layer, TimestepBlock):
                 x = layer(x, emb)
-            elif isinstance(layer, (AttentionBlock, ObjectAwareCrossAttention, PixelCrossAttention)):
+            elif isinstance(layer, (AttentionBlock, ObjectAwareCrossAttention)):
                 x, obj_attn_weights, extra_output = layer(x, cond_kwargs)
             else:
                 x = layer(x)
@@ -398,18 +401,11 @@ class ObjectAwareCrossAttention(nn.Module):
         assert self.use_positional_embedding
 
         self.use_checkpoint = use_checkpoint
-
-        # Standalone self-attention sub-layer (image patches only, no layout objects involved), applied
-        # before the cross-attention below -- two sequential sub-layers (self-attn, then cross-attn), like
-        # a standard transformer decoder block, instead of fusing self- and cross-attention into the one
-        # joint softmax the cross-attention step below already does on its own. proj_out is zero-initialized
-        # so this sub-layer starts as a no-op: a model fine-tuned from a checkpoint saved before this change
-        # behaves identically at first and only gradually learns to use the extra capacity.
-        self.self_attn_norm = normalization(channels)
-        self.self_attn_qkv = conv_nd(1, channels, 3 * channels, 1)
-        self.self_attn = QKVAttentionLegacy(self.num_heads)
-        # self.self_attn_positional_embedding = nn.Parameter(th.randn(channels // self.num_heads, resolution ** 2) / channels ** 0.5)
-        self.self_attn_proj_out = zero_module(conv_nd(1, channels, channels, 1))
+        # self.self_attn_norm = normalization(channels)
+        # self.self_attn_qkv = conv_nd(1, channels, 3 * channels, 1)
+        # self.self_attn = QKVAttentionLegacy(self.num_heads)
+        # # self.self_attn_positional_embedding = nn.Parameter(th.randn(channels // self.num_heads, resolution ** 2) / channels ** 0.5)
+        # self.self_attn_proj_out = zero_module(conv_nd(1, channels, channels, 1))
 
 
         self.qkv_projector = conv_nd(1, channels, 3 * channels, 1)
@@ -448,10 +444,10 @@ class ObjectAwareCrossAttention(nn.Module):
         b, c, *spatial = x.shape
         x = x.reshape(b, c, -1)  # N x C x (HxW)
 
-        # self-attention sub-layer: image patches attending only to each other, before the cross-attention
-        # to layout objects below. See __init__ for why proj_out is zero-initialized.
-        self_attn_qkv = self.self_attn_qkv(self.self_attn_norm(x))  # N x 3C x L1
-        x = x + self.self_attn_proj_out(self.self_attn(self_attn_qkv))#, positional_embedding=self.self_attn_positional_embedding))
+        # # self-attention sub-layer: image patches attending only to each other, before the cross-attention
+        # # to layout objects below. See __init__ for why proj_out is zero-initialized.
+        # self_attn_qkv = self.self_attn_qkv(self.self_attn_norm(x))  # N x 3C x L1
+        # x = x + self.self_attn_proj_out(self.self_attn(self_attn_qkv))#, positional_embedding=self.self_attn_positional_embedding))
 
         #C: channels, L1: output_dim, L2: num_layouts
         qkv = self.qkv_projector(self.norm_for_qkv(x))  # N x 3C x L1, L1=H*W
@@ -543,9 +539,9 @@ class ObjectAwareCrossAttention(nn.Module):
 
         #additional output for object attention weights at image_size resolution
         obj_attn_weights = attn_output_weights.reshape(bs, self.num_heads, L1, L1 + L2)
-        obj_attn_weights = torch.mean(obj_attn_weights[:,:,:,L1:], dim=1).transpose(1, 2).reshape(bs*L2, *spatial)  # (N, L1, L1+L2)
-        obj_attn_weights = torch.kron(obj_attn_weights.contiguous(), self.ones_kernel.to(obj_attn_weights.device).type(obj_attn_weights.dtype)).reshape(bs, L2, self.image_size**2)  # (N, L1+img_size_scale_factor-1, L1+img_size_scale_factor-1)
-        obj_attn_weights = obj_attn_weights.reshape(bs, L2, self.image_size, self.image_size)  # (N, L1+img_size_scale_factor-1, L1+img_size_scale_factor-1)
+        obj_attn_weights = torch.mean(obj_attn_weights[:,:,:,L1:], dim=1).transpose(1, 2).reshape(bs, L2, *spatial)  # (N, L1, L1+L2)
+        # obj_attn_weights = torch.kron(obj_attn_weights.contiguous(), self.ones_kernel.to(obj_attn_weights.device).type(obj_attn_weights.dtype)).reshape(bs, L2, self.image_size**2)  # (N, L1+img_size_scale_factor-1, L1+img_size_scale_factor-1)
+        # obj_attn_weights = obj_attn_weights.reshape(bs, L2, self.image_size, self.image_size)  # (N, L1+img_size_scale_factor-1, L1+img_size_scale_factor-1)
 
         # obj_attn_weights = attn_output_weights.reshape(bs, self.num_heads, L1, L1 + L2)
         # obj_attn_weights = torch.mean(obj_attn_weights[:, :, :, L1:], dim=1).transpose(1,2).reshape(bs, L2, *spatial)  # (B, L2 (=4), H, W)
@@ -576,141 +572,6 @@ class ObjectAwareCrossAttention(nn.Module):
                 })
 
         return output, obj_attn_weights, extra_output
-
-
-class PixelCrossAttention(nn.Module):
-    """
-    An attention block that allows pixel-level spatial positions to attend to each other.
-    """
-
-    def __init__(
-            self,
-            channels,
-            num_heads=1,
-            num_head_channels=-1,
-            encoder_channels=None,
-            return_attention_embeddings=False,
-            resolution=None,
-            type=None,
-            channels_scale_for_positional_embedding=1.0,
-    ):
-        super().__init__()
-        self.type = type
-        self.resolution = resolution
-        self.return_attention_embeddings = return_attention_embeddings
-        self.channels_scale_for_positional_embedding = channels_scale_for_positional_embedding
-
-        self.channels = channels
-        if num_head_channels == -1:
-            self.num_heads = num_heads
-        else:
-            assert (
-                    channels % num_head_channels == 0
-            ), f"q,k,v channels {channels} is not divisible by num_head_channels {num_head_channels}"
-            self.num_heads = channels // num_head_channels
-
-
-        #q projection: image content
-        self.q_projector = conv_nd(1, channels, channels, 1)
-        self.norm_for_q = normalization(channels)
-
-        if encoder_channels is not None:
-            self.encoder_channels= encoder_channels
-            self.layout_content_embedding_projector = conv_nd(1, encoder_channels, channels * 2, 1)
-            self.layout_position_embedding_projector = conv_nd(1, encoder_channels, int(channels * self.channels_scale_for_positional_embedding), 1)
-           
-            self.norm_for_obj_class_embedding = normalization(encoder_channels)
-            self.norm_for_layout_positional_embedding = normalization(int(channels * self.channels_scale_for_positional_embedding))
-            self.norm_for_image_pixel_positional_embedding = normalization(int(channels * self.channels_scale_for_positional_embedding))
-
-        self.proj_out = zero_module(conv_nd(1, channels, channels, 1))
-
-    def forward(self, x, cond_kwargs):
-        '''
-        :param x: (N, C, H, W)
-        :param cond_kwargs['xf_out']: (N, C, L2)
-        :return:
-            extra_output: N x L2 x 3 x ds x ds
-        '''
-        extra_output = None
-        b, c, *spatial = x.shape
-        x = x.reshape(b, c, -1)  # N x C x (HxW)
-
-        #
-        all_obj_attn_weights = cond_kwargs['all_obj_attn_weights']  # (N, L1, L2)
-        sec_attn_output_weights = all_obj_attn_weights[0].unsqueeze(0)
-        for w in all_obj_attn_weights[1:]:
-            sec_attn_output_weights = torch.concatenate([sec_attn_output_weights, w.unsqueeze(0)], dim=0)
-        sec_attn_output_weights = torch.mean(sec_attn_output_weights, dim=0)
-
-        #C: channels, L1: output_dim, L2: num_layouts
-        q = self.q_projector(self.norm_for_q(x))  # N x 3C x L1, L1=H*W
-        bs, C, L1, L2 = q.shape[0], self.channels, q.shape[2], cond_kwargs['obj_bbox_embedding'].shape[-1]
-
-        # positional embedding for image pixel
-        image_pixel_positional_embedding = self.layout_position_embedding_projector(cond_kwargs['image_patch_bbox_embedding_for_resolution{}'.format(self.resolution)])  # N x C * channels_scale_for_positional_embedding x L1
-        image_pixel_positional_embedding = self.norm_for_image_pixel_positional_embedding(image_pixel_positional_embedding)  # (N, C * channels_scale_for_positional_embedding, L1)
-        image_pixel_positional_embedding = image_pixel_positional_embedding.reshape(bs * self.num_heads, int(C * self.channels_scale_for_positional_embedding) // self.num_heads, L1)  # (N * num_heads, C * channels_scale_for_positional_embedding // num_heads, L1)
-
-        # content embedding for image pixel
-        q_image_pixel_content_embedding = q.reshape(bs * self.num_heads, C // self.num_heads, L1)  # (N // num_heads, C // num_heads, L1)
-
-        # embedding for image pixel
-        q_image_pixel = torch.cat([q_image_pixel_content_embedding, image_pixel_positional_embedding], dim=1)  # (N // num_heads, (1+channels_scale_for_positional_embedding) * C // num_heads, L1)
-
-
-
-        # positional embedding for layout
-        layout_positional_embedding = self.layout_position_embedding_projector(cond_kwargs['obj_bbox_embedding'])  # N x C*channels_scale_for_positional_embedding x L2
-        layout_positional_embedding = self.norm_for_layout_positional_embedding(layout_positional_embedding)  # (N, C * channels_scale_for_positional_embedding, L2)
-        layout_positional_embedding = layout_positional_embedding.reshape(bs * self.num_heads, int(C * self.channels_scale_for_positional_embedding) // self.num_heads, L2)  # (N // num_heads, channels_scale_for_positional_embedding * C // num_heads, L2)
-
-        # content embedding for layout
-        layout_content_embedding = (cond_kwargs['xf_out'] + self.norm_for_obj_class_embedding(cond_kwargs['obj_class_embedding'])) / 2
-        k_layout_content_embedding, v_layout_content_embedding = self.layout_content_embedding_projector(layout_content_embedding).split(C, dim=1)  # 2 x (N x C x L2)
-        k_layout_content_embedding = k_layout_content_embedding.reshape(bs * self.num_heads, C // self.num_heads, L2)  # (N // num_heads, C // num_heads, L2)
-        v_layout_content_embedding = v_layout_content_embedding.reshape(bs * self.num_heads, C // self.num_heads, L2)  # (N // num_heads, C // num_heads, L2)
-
-        # embedding for layout
-        k_layout = torch.cat([k_layout_content_embedding, layout_positional_embedding], dim=1)  # (N // num_heads, (1+channels_scale_for_positional_embedding) * C // num_heads, L2)
-        v_layout = v_layout_content_embedding  # (N // num_heads, C // num_heads, L2)
-
-
-
-        #  mix embedding for cross attention
-        q_mix = q_image_pixel # (N // num_heads, (1+channels_scale_for_positional_embedding) * C // num_heads, L1)
-        k_mix = k_layout  # (N // num_heads, (1+channels_scale_for_positional_embedding) * C // num_heads, L2)
-        v_mix = v_layout # (N // num_heads, 1 * C // num_heads, L2)
-
-        scale = 1 / math.sqrt(math.sqrt(int((1+self.channels_scale_for_positional_embedding) * C) // self.num_heads))
-        attn_output_weights = th.einsum(
-            "bct,bcs->bts", q_mix * scale, k_mix * scale
-        )  # More stable with f16 than dividing afterwards, (N x num_heads, L1, L2)
-
-        attn_output_weights = attn_output_weights.view(bs * self.num_heads, L1, L2)
-
-        dtype = attn_output_weights.dtype
-        attn_output_weights = th.softmax(attn_output_weights.float(), dim=-1)  # (N x num_heads, L1, L1+L2)
-        attn_output_weights = (attn_output_weights * sec_attn_output_weights).type(dtype)
-
-        attn_output = th.einsum("bts,bcs->bct", attn_output_weights, v_mix)  # (N x num_heads, C // num_heads, L1)
-        attn_output = attn_output.reshape(bs, C, L1)  # (N, C, L1)
-
-        attn_soft_masks = attn_output_weights.transpose(1,2).reshape(bs, L2, *spatial)
-
-        h = self.proj_out(attn_output)
-
-        output = (x + h).reshape(b, c, *spatial)
-
-        if self.return_attention_embeddings:
-            assert cond_kwargs is not None
-            if extra_output is None:
-                extra_output = {}
-            extra_output.update({"attn_map": attn_output_weights.detach().view(bs, self.num_heads, L1, L2)})
-
-        return output, attn_soft_masks, extra_output
-
-
 
 
 def count_flops_attn(model, _x, y):
@@ -857,8 +718,6 @@ class LayoutDiffusionUNetModel(nn.Module):
         elif self.attention_block_type == 'ObjectAwareCrossAttention':
             attention_block_fn = ObjectAwareCrossAttention
 
-        pixel_attention_block_fn = PixelCrossAttention
-
         self.image_size = image_size
         self.use_positional_embedding_for_attention = use_positional_embedding_for_attention
 
@@ -953,70 +812,6 @@ class LayoutDiffusionUNetModel(nn.Module):
                 ch = out_ch
                 input_block_chans.append(ch)
                 ds *= 2
-
-            #Each mult_step add 3 layers: [ResBlock + attention (if needed)]x2 + resblock_down (if not last level)
-            #level:             -     0       -      1      -      2      -        3      -        4       -    5    
-            #18 blocks:     0   -> 1-2 -> 3   -> 4-5 -> 6   -> 7-8 -> 9   -> 10-11 -> 12  -> 13-14 -> 15   -> 16-17 
-            #resolution:    256 -> 256 -> 128 -> 128 -> 64  -> 64  -> 32  -> 32    -> 16  -> 16    -> 8    -> 8
-            #channels:      256 -> 256 -> 256 -> 256 -> 256 -> 512 -> 512 -> 512   -> 512 -> 1024  -> 1024 -> 1024
-
-        # --- BrushNet-style background-injection branch ---
-        # A width- and depth-matched mirror of the main encoder above (same channel_mult/num_res_blocks/
-        # resblock_updown schedule, so self.bg_input_blocks[i] always outputs the same shape as
-        # self.input_blocks[i]), but plain-convolutional (no layout cross-attention) and fed the known
-        # background (zeroed inside the bbox, exactly like the main branch's own conditioning used to be)
-        # plus the hard mask. Its features are injected into the main branch via 1x1 convs that are
-        # zero-initialized (zero_module), so at the start of fine-tuning the branch contributes nothing and
-        # the pretrained main branch's behavior is preserved -- it only gradually learns to use the
-        # hierarchical background context as training proceeds. This replaces concatenating bkg_image/
-        # bbox_hard_mask into the main branch's input channels, which forced the whole network to carry
-        # background information through every layer using only its own capacity.
-        bg_in_channels = 4  # 3-channel background (zeroed inside bbox) + 1-channel hard mask
-        bg_ch = int(channel_mult[0] * model_channels)
-        self.bg_input_blocks = nn.ModuleList(
-            [TimestepEmbedSequential(conv_nd(dims, bg_in_channels, bg_ch, 3, padding=1))]
-        )
-        self.bg_zero_convs = nn.ModuleList(
-            [zero_module(conv_nd(dims, bg_ch, bg_ch, 1))]
-        )
-        for level, mult in enumerate(channel_mult):
-            for _ in range(num_res_blocks):
-                self.bg_input_blocks.append(
-                    TimestepEmbedSequential(
-                        ResBlock(
-                            bg_ch,
-                            time_embed_dim,
-                            dropout,
-                            out_channels=int(mult * model_channels),
-                            dims=dims,
-                            use_checkpoint=use_checkpoint,
-                            use_scale_shift_norm=use_scale_shift_norm,
-                        )
-                    )
-                )
-                bg_ch = int(mult * model_channels)
-                self.bg_zero_convs.append(zero_module(conv_nd(dims, bg_ch, bg_ch, 1)))
-
-            if level != len(channel_mult) - 1:
-                bg_out_ch = bg_ch
-                self.bg_input_blocks.append(
-                    TimestepEmbedSequential(
-                        ResBlock(
-                            bg_ch,
-                            time_embed_dim,
-                            dropout,
-                            out_channels=bg_out_ch,
-                            dims=dims,
-                            use_checkpoint=use_checkpoint,
-                            use_scale_shift_norm=use_scale_shift_norm,
-                            down=True,
-                        )
-                        if resblock_updown else Downsample(bg_ch, conv_resample, dims=dims, out_channels=bg_out_ch)
-                    )
-                )
-                bg_ch = bg_out_ch
-                self.bg_zero_convs.append(zero_module(conv_nd(dims, bg_ch, bg_ch, 1)))
-    
 
         print('middle attention layer: ds = {}, resolution = {}'.format(ds, self.image_size // ds))
         self.middle_block = TimestepEmbedSequential(
@@ -1118,158 +913,12 @@ class LayoutDiffusionUNetModel(nn.Module):
             #resolution:    8    -> 16   -> 16   -> 32   -> 32  -> 64  -> 64   -> 128 -> 128   -> 256 -> 256   -> 256
             #channels:      1024 -> 1024 -> 1024 -> 1024 -> 512 -> 512 -> 512  -> 512 -> 256   -> 256 -> 256   -> 256
 
-    
-        self.pixel_attn_block = TimestepEmbedSequential(
-            pixel_attention_block_fn(
-                ch,
-                num_heads=1,
-                num_head_channels=-1,
-                encoder_channels=encoder_channels,
-                resolution=self.image_size,
-                type='pixel_attention',
-                channels_scale_for_positional_embedding=self.channels_scale_for_positional_embedding,
-            ))
 
         self.out = nn.Sequential(
             normalization(ch),
             SiLU(),
             zero_module(conv_nd(dims, input_ch, out_channels, 3, padding=1)),
         )
-
-        # # ds_rgb, ds_nir = ds, ds
-        # # rgb_input_block_chans = input_block_chans.copy()
-        # # nir_input_block_chans = input_block_chans.copy()
-
-        # self.rgb_output_blocks = nn.ModuleList([])
-        # for level, mult in list(enumerate(channel_mult))[::-1]:     # 6 times: [4,4 ,2,2 ,1,1]
-        #     for i in range(num_res_blocks + 1):     # 3 times  
-        #         ich = rgb_input_block_chans.pop()
-        #         layers = [
-        #             ResBlock(
-        #                 ch + ich,
-        #                 time_embed_dim,
-        #                 dropout,
-        #                 out_channels=int(model_channels * mult),
-        #                 dims=dims,
-        #                 use_checkpoint=use_checkpoint,
-        #                 use_scale_shift_norm=use_scale_shift_norm,
-        #             )
-        #         ]
-        #         ch = int(model_channels * mult)
-        #         if ds_rgb in attention_ds:
-        #             print('decoder attention layer: ds = {}, resolution = {}'.format(ds_rgb, self.image_size // ds_rgb))
-        #             for _ in range(self.num_attention_blocks):
-        #                 layers.append(
-        #                     attention_block_fn(
-        #                         ch,
-        #                         use_checkpoint=use_checkpoint,
-        #                         num_heads=num_heads_upsample,
-        #                         num_head_channels=num_head_channels,
-        #                         encoder_channels=encoder_channels,
-        #                         ds=ds_rgb,
-        #                         resolution=int(self.image_size // ds_rgb),
-        #                         type='output',
-        #                         use_positional_embedding=self.use_positional_embedding_for_attention,
-        #                         use_key_padding_mask=self.use_key_padding_mask,
-        #                         channels_scale_for_positional_embedding=self.channels_scale_for_positional_embedding,
-        #                         norm_first=self.norm_first,
-        #                         norm_for_obj_embedding=self.norm_for_obj_embedding
-        #                     )
-        #                 )
-        #         if level and i == num_res_blocks:
-        #             out_ch = ch
-        #             layers.append(
-        #                 ResBlock(
-        #                     ch,
-        #                     time_embed_dim,
-        #                     dropout,
-        #                     out_channels=out_ch,
-        #                     dims=dims,
-        #                     use_checkpoint=use_checkpoint,
-        #                     use_scale_shift_norm=use_scale_shift_norm,
-        #                     up=True,
-        #                 )
-        #                 if resblock_updown else Upsample(ch, conv_resample, dims=dims, out_channels=out_ch)
-        #             )
-        #             ds_rgb //= 2
-        #         self.rgb_output_blocks.append(TimestepEmbedSequential(*layers))
-
-        # # ch = 1024
-        # self.nir_output_blocks = nn.ModuleList([])
-        # for level, mult in list(enumerate(channel_mult))[::-1]:     # 6 times: [4,4 ,2,2 ,1,1]
-        #     for i in range(num_res_blocks + 1):     # 3 times  
-        #         ich = nir_input_block_chans.pop()
-        #         layers = [
-        #             ResBlock(
-        #                 ch + ich,
-        #                 time_embed_dim,
-        #                 dropout,
-        #                 out_channels=int(model_channels * mult),
-        #                 dims=dims,
-        #                 use_checkpoint=use_checkpoint,
-        #                 use_scale_shift_norm=use_scale_shift_norm,
-        #             )
-        #         ]
-        #         ch = int(model_channels * mult)
-        #         if ds_nir in attention_ds:
-        #             print('decoder attention layer: ds = {}, resolution = {}'.format(ds_nir, self.image_size // ds_nir))
-        #             for _ in range(self.num_attention_blocks):
-        #                 layers.append(
-        #                     attention_block_fn(
-        #                         ch,
-        #                         use_checkpoint=use_checkpoint,
-        #                         num_heads=num_heads_upsample,
-        #                         num_head_channels=num_head_channels,
-        #                         encoder_channels=encoder_channels,
-        #                         ds=ds_nir,
-        #                         resolution=int(self.image_size // ds_nir),
-        #                         type='output',
-        #                         use_positional_embedding=self.use_positional_embedding_for_attention,
-        #                         use_key_padding_mask=self.use_key_padding_mask,
-        #                         channels_scale_for_positional_embedding=self.channels_scale_for_positional_embedding,
-        #                         norm_first=self.norm_first,
-        #                         norm_for_obj_embedding=self.norm_for_obj_embedding
-        #                     )
-        #                 )
-        #         if level and i == num_res_blocks:
-        #             out_ch = ch
-        #             layers.append(
-        #                 ResBlock(
-        #                     ch,
-        #                     time_embed_dim,
-        #                     dropout,
-        #                     out_channels=out_ch,
-        #                     dims=dims,
-        #                     use_checkpoint=use_checkpoint,
-        #                     use_scale_shift_norm=use_scale_shift_norm,
-        #                     up=True,
-        #                 )
-        #                 if resblock_updown else Upsample(ch, conv_resample, dims=dims, out_channels=out_ch)
-        #             )
-        #             ds_nir //= 2
-        #         self.nir_output_blocks.append(TimestepEmbedSequential(*layers))
-
-        #     #input of output_block_0 = concat[input_block_17, middle]
-        #     #Each mult_step add 3 layers, each layer: ResBlock + attention (if needed) + resblock_up (if not first level)
-        #     #level:              0       -       1       -      2      -       3      -        4      -        5    
-        #     #18 blocks:     0-1  -> 2    -> 3-4  -> 5    -> 6-7 -> 8   -> 9-10 -> 11  -> 12-13 -> 14  -> 15-16 -> 17
-        #     #resolution:    8    -> 16   -> 16   -> 32   -> 32  -> 64  -> 64   -> 128 -> 128   -> 256 -> 256   -> 256
-        #     #channels:      1024 -> 1024 -> 1024 -> 1024 -> 512 -> 512 -> 512  -> 512 -> 256   -> 256 -> 256   -> 256
-
-
-        # self.rgb_out = nn.Sequential(
-        #     normalization(ch),
-        #     SiLU(),
-        #     zero_module(conv_nd(dims, input_ch, 6, 3, padding=1)),   #change: rgb_out_channels = 6 for [mean,variance]
-        # )
-
-        # self.nir_out = nn.Sequential(
-        #     normalization(ch),
-        #     SiLU(),
-        #     zero_module(conv_nd(dims, input_ch, 2, 3, padding=1)),  #change: nir_out_channels = 2 for [mean,variance]
-        # )
-
-
         self.use_fp16 = use_fp16
 
     def convert_to_fp16(self):
@@ -1279,27 +928,55 @@ class LayoutDiffusionUNetModel(nn.Module):
         self.input_blocks.apply(convert_module_to_f16)
         self.middle_block.apply(convert_module_to_f16)
         self.output_blocks.apply(convert_module_to_f16)
-        # self.rgb_output_blocks.apply(convert_module_to_f16)
-        # self.nir_output_blocks.apply(convert_module_to_f16)
         self.layout_encoder.convert_to_fp16()
-        self.pixel_attn_block.apply(convert_module_to_f16)
-        self.bg_input_blocks.apply(convert_module_to_f16)
-        self.bg_zero_convs.apply(convert_module_to_f16)
 
+   
 
-    def slerp(self, v0, v1, t):
-        """Spherical interpolation."""
-        #require batch_size = 1
-        v0_norm = v0 / th.norm(v0)
-        v1_norm = v1 / th.norm(v1)
-        dot = (v0_norm * v1_norm).sum()
-        omega = th.acos(dot)
-        so = th.sin(omega)
-        res = (th.sin(t * omega) / so) * v0 + (th.sin((1.0 - t) * omega) / so) * v1
-        return res 
+    def fuse_layout_attention_maps(self,
+        attn_list: List[torch.Tensor],
+        target_size: int = 256,
+        fire_channel: int = 1,
+        eps: float = 1e-8,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if len(attn_list) == 0:
+            raise ValueError("attn_list is empty")
 
+        num_channels = attn_list[0].shape[1]
+        normalized_resized = []
 
-    def forward(self, x, timesteps, obj_class=None, obj_bbox=None, obj_mask=None, is_valid_obj=None, bkg_image=None, bbox_hard_mask=None, bbox_soft_mask=None, mode='val', x_t_1_end=None, rgb_bkg_t=None, rgb_frg_mix_ratio=None, **kwargs):     
+        for i, attn in enumerate(attn_list):
+            if (attn.dim() != 4 or attn.shape[1] != num_channels or attn.shape[-1] != attn.shape[-2]): #and attn.shape[-2] == 32:
+                raise ValueError(f"attn_list[{i}]: expected (B, {num_channels}, R, R), got {tuple(attn.shape)}")
+
+            # ---- DiffuMask Eq. 2, own-max normalization: PER CHANNEL, this
+            # block's own spatial max (its own resolution, before resizing) ----
+            own_max = attn.amax(dim=(-2, -1), keepdim=True).clamp_min(eps)   # (B, C, 1, 1)
+            normalized = attn / own_max                                       # (B, C, R, R); each channel's own peak == 1
+
+            # ---- resize to the common target size. Safe to do after the
+            # division above: resize(x / c) == resize(x) / c exactly, for c a
+            # per-map scalar, since bilinear interpolation is linear. ----
+            resized = F.interpolate(
+                normalized, size=(target_size, target_size),
+                mode="bilinear", align_corners=False,
+            )
+            normalized_resized.append(resized)
+
+        # ---- flat average over every block, regardless of resolution -- this
+        # IS DiffuMask's Eq. 2 in full: one combined mean over all (s, t)
+        # sources, no separate resolution-level weighting or grouping. ----
+        stacked = torch.stack(normalized_resized, dim=0)   # (num_blocks, B, C, target, target)
+        output1 = stacked.mean(dim=0)                        # (B, C, target, target)
+        # output1 = F.interpolate(output1, scale_factor=2, mode='nearest')
+        
+        output2 = torch.argmax(torch.concat([output1[:,0:1]*1.75, output1[:,1:2]], dim=1), dim=1).type(torch.float32)               # (B, target, target)
+
+        return output1, output2
+    
+    
+    
+    
+    def forward(self, x, timesteps, obj_class=None, obj_bbox=None, obj_mask=None, is_valid_obj=None, bkg_image=None, bbox_hard_mask=None, bbox_soft_mask=None, mode='val', rgb_bkg_t=None, rgb_frg_mix_ratio=None, **kwargs):     
         hs, extra_outputs, all_obj_attn_weights = [], [], []
 
         # mask = bbox_hard_mask.to(x.device).type(x.dtype)
@@ -1307,60 +984,36 @@ class LayoutDiffusionUNetModel(nn.Module):
         # x = torch.concat([x, x_cond*(1-mask)], dim=1)
         
         # x = torch.concat([x, bkg_image], dim=1)
+        if bkg_image is None:
+            bkg_image = torch.zeros_like(x[:,0:3])
+            bbox_hard_mask = torch.zeros_like(x[:,0:1])
+        x = torch.concat([x[:,0:3]*bbox_hard_mask + bkg_image*(1-bbox_hard_mask),x[:,3:4]],dim=1) #use rgb_bkg, keep nir_noise + rgb_frg_noise
         
-        if mode == 'train':
-            bkg_image = bkg_image*(1-bbox_hard_mask)
-            x = torch.concat([x, bkg_image], dim=1) #concatenate whole bkg_image with noise x_t as input of unet (7 channels)
+        # if mode == 'train':
+        #     #4-channel input
+        #     bkg_image = bkg_image*(1-bbox_hard_mask)
+        #     x = torch.concat([x, bkg_image], dim=1) #concatenate whole bkg_image with noise x_t as input of unet (7 channels)
 
-            # #7-channel input
-            # mask = bbox_hard_mask.to(x.device).type(x.dtype)
-            # x = torch.concat([x[:,0:3]*mask +rgb_bkg_t*(1-mask), x[:,3:4]], dim=1)
-            # x = torch.concat([x, bkg_image], dim=1) #concatenate rgb_bkg (masked by bbox_hard_mask) with noised image as input of unet (7 channels)        
+        #     # #7-channel input
+        #     # mask = bbox_hard_mask.to(x.device).type(x.dtype)
+        #     # x = torch.concat([x[:,0:3]*mask +rgb_bkg_t*(1-mask), x[:,3:4]], dim=1)
+        #     # x = torch.concat([x, bkg_image], dim=1) #concatenate rgb_bkg (masked by bbox_hard_mask) with noised image as input of unet (7 channels)        
 
-            # #4-channel input
-            # mask = bbox_hard_mask.to(x.device).type(x.dtype)
-            # x = torch.concat([x[:,0:3]*mask + bkg_image*(1-mask), x[:,3:4]], dim=1) #concatenate rgb_bkg (masked by bbox_hard_mask) with noised nir channel as input of unet (4 channels)
+        #     pass
+        # elif mode == 'val':
 
-            pass
-        elif mode == 'val':
-            # #method 1: linear interpolation
-            # x_rgb_mix = (rgb_bkg_t[0,0:3]*th.sqrt(rgb_frg_mix_ratio) + x[:,0:3]*th.sqrt(1-rgb_frg_mix_ratio))*bbox_hard_mask + x[:,0:3]*(1-bbox_hard_mask)
-
-            # # #method 2: slerp
-            # # x_rgb_frg_mix = self.slerp(rgb_bkg_t[:,0:3]*bbox_hard_mask, x[:,0:3]*bbox_hard_mask, rgb_frg_mix_ratio) 
-            # # x_rgb_mix = x_rgb_frg_mix*bbox_hard_mask + rgb_bkg_t[:,0:3]*(1-bbox_hard_mask) 
+        #     if rgb_frg_mix_ratio is None:
+        #         rgb_frg_mix_ratio = torch.tensor(0.00).cuda()
             
-            # x = torch.concat([x_rgb_mix, x[:,3:4]], dim=1) #concatenate mixed rgb with nir channel
-            #concatenate whole bkg_image with noise x_t as input of unet (7 channels)
-            
-            # bkg_image = bkg_image*(1-bbox_hard_mask)
-            # x = torch.concat([x, bkg_image], dim=1)
-            
-            if rgb_frg_mix_ratio is None:
-                rgb_frg_mix_ratio = torch.tensor(0.00).cuda()
-            
-            bkg_image = bkg_image*(1-bbox_hard_mask)
-            mask = bbox_soft_mask.to(x.device).type(x.dtype)
+        #     bkg_image = bkg_image*(1-bbox_hard_mask)
+        #     mask = bbox_soft_mask.to(x.device).type(x.dtype)
 
-            # tmp = mask == 1.
-            # mask = torch.where(tmp, 0.95 , mask)  #soft mask for rgb channel, hard mask for nir channel
+        #     x = torch.concat([x[:,0:3]*mask + rgb_bkg_t[0,0:3]*(1-mask), x[:,3:4]], dim=1) #concatenate mixed rgb with nir channel
+        #     x = torch.concat([x, bkg_image], dim=1) #concatenate
 
-            x = torch.concat([x[:,0:3]*mask + rgb_bkg_t[0,0:3]*(1-mask), x[:,3:4]], dim=1) #concatenate mixed rgb with nir channel
-            x = torch.concat([x, bkg_image], dim=1) #concatenate
-
-            # x = torch.concat([(x[:,0:3]*th.sqrt(1-rgb_frg_mix_ratio)+rgb_bkg_t[0,0:3]*th.sqrt(rgb_frg_mix_ratio))*mask + bkg_image*(1-mask), x[:,3:4]], dim=1)
-            
-            # mask = bbox_hard_mask.to(x.device).type(x.dtype)
-            # x = torch.concat([x[:,0:3]*mask +rgb_bkg_t*(1-mask), x[:,3:4]], dim=1)
-            # x = torch.concat([x, bkg_image], dim=1)
-            
-
-            # print("running mode: {}".format(mode))
-            pass
-        else:
-            raise NotImplementedError('unknown mode: {}'.format(mode))
-
-        bg_x = torch.concat([bkg_image*(1-bbox_hard_mask), bbox_hard_mask], dim=1)
+        #     pass
+        # else:
+        #     raise NotImplementedError('unknown mode: {}'.format(mode))
 
         emb = self.time_embed(timestep_embedding(timesteps, self.model_channels))
 
@@ -1374,58 +1027,10 @@ class LayoutDiffusionUNetModel(nn.Module):
 
         emb = emb + xf_proj.to(emb)
 
-        # h = x.type(self.dtype)
-        # #encoder
-        # for module in self.input_blocks:
-        #     h, extra_output = module(h, emb, layout_outputs)
-        #     if extra_output is not None:
-        #         extra_outputs.append(extra_output)
-        #     hs.append(h)
-        # h, extra_output = self.middle_block(h, emb, layout_outputs)
-        # #middle
-        # if extra_output is not None:
-        #     extra_outputs.append(extra_output)
-        
-
-        # #decoder
-        # first_proc = True
-        # for rgb_module, nir_module in zip(self.rgb_output_blocks, self.nir_output_blocks):
-        #     enc_h = hs.pop()
-        #     if first_proc:
-        #         rgb_h, rgb_extra_output = rgb_module(th.cat([h, enc_h], dim=1), emb, layout_outputs)
-        #         nir_h, nir_extra_output = nir_module(th.cat([h, enc_h], dim=1), emb, layout_outputs)
-        #         first_proc=False
-        #         if extra_output is not None:
-        #             extra_outputs.append(rgb_extra_output)
-        #             extra_outputs.append(nir_extra_output)
-        #     else:
-        #         rgb_h, rgb_extra_output = rgb_module(th.cat([rgb_h, enc_h], dim=1), emb, layout_outputs)
-        #         nir_h, nir_extra_output = nir_module(th.cat([nir_h, enc_h], dim=1), emb, layout_outputs)
-        #         if extra_output is not None:
-        #             extra_outputs.append(rgb_extra_output)
-        #             extra_outputs.append(nir_extra_output)
-            
-            
-        # rgb_h = rgb_h.type(x.dtype)
-        # rgb_h = self.rgb_out(rgb_h)
-        # nir_h = nir_h.type(x.dtype)
-        # nir_h = self.nir_out(nir_h)
-
-        # h = th.cat([rgb_h[:,0:3], nir_h[:,0:1], rgb_h[:,3:6], nir_h[:,1:2]], dim=1)  #concatenate 4c-mean & 4c-variance
-
-        # # background side branch: run once, cache one zero-conv-projected feature map per main input_block
-        # bg_h = bg_x.type(self.dtype)
-        # bg_features = []
-        # for bg_module, zero_conv in zip(self.bg_input_blocks, self.bg_zero_convs):
-        #     bg_h, _, _ = bg_module(bg_h, emb)
-        #     bg_features.append(zero_conv(bg_h))
-
         h = x.type(self.dtype)
         #encoder
-        for i, module in enumerate(self.input_blocks):
+        for module in self.input_blocks:
             h, obj_attn_weights, extra_output = module(h, emb, layout_outputs)
-            # if i>=3:
-            #     h = h + bg_features[i]  # hierarchical background injection, see bg_input_blocks in __init__
             if extra_output is not None:
                 extra_outputs.append(extra_output)
             if obj_attn_weights is not None:
@@ -1445,13 +1050,14 @@ class LayoutDiffusionUNetModel(nn.Module):
                 all_obj_attn_weights.append(obj_attn_weights)
             if extra_output is not None:
                 extra_outputs.append(extra_output)
-
-        # layout_outputs['all_obj_attn_weights'] = all_obj_attn_weights
-        # h, attn_soft_masks, extra_output = self.pixel_attn_block(h, emb, layout_outputs)
-        attn_soft_masks = all_obj_attn_weights[-1]
         
+        
+        if timesteps[0]==0: 
+            attn_masks =   self.fuse_layout_attention_maps(attn_list=all_obj_attn_weights,)     #include both soft & hard masks
+        else:
+            attn_masks = [None, None]
         h = h.type(x.dtype)
         h = self.out(h)
 
 
-        return [h, attn_soft_masks, extra_outputs]
+        return [h, attn_masks, extra_outputs]

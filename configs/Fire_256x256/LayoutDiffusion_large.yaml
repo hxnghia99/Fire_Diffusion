@@ -1,11 +1,11 @@
 model:
   type: layout_diffusion.layout_diffusion_unet.LayoutDiffusionUNetModel
   parameters:
-    image_size: 128
+    image_size: 256
     use_fp16: True
     use_scale_shift_norm: True
-    in_channels: 7  
-    out_channels: 8       # background/mask now enter via the bg_input_blocks side branch, not concatenated here
+    in_channels: 4
+    out_channels: 8
     model_channels: 256
     encoder_channels: 256 # assert same as layout_encoder.hidden_dim
     num_head_channels: 64
@@ -14,8 +14,8 @@ model:
     num_res_blocks: 2
     num_attention_blocks: 1
     resblock_updown: True
-    attention_ds: [ 32, 16, 8, 4] #for 128
-    channel_mult: [ 1, 2, 2, 4, 4 ] #[ 1, 1, 2, 2, 4, 4 ] #for 128
+    attention_ds: [ 32, 16, 8 ]
+    channel_mult: [ 1, 1, 2, 2, 4, 4 ]
     dropout: 0.0
     use_checkpoint: False
     use_positional_embedding_for_attention: True
@@ -25,7 +25,7 @@ model:
     layout_encoder:
       type: layout_diffusion.layout_encoder.LayoutTransformerEncoder
       parameters:
-        used_condition_types: ['obj_class', 'obj_bbox', 'is_valid_obj', 'bbox_hard_mask', 'dilated_hard_mask', 'bkg_image', 'nir_exists', 'bbox_soft_mask']
+        used_condition_types: ['obj_class', 'obj_bbox', 'is_valid_obj', 'bbox_hard_mask', 'bkg_image', 'nir_exists', 'bbox_soft_mask', 'fire_bbox_hard_mask']
         hidden_dim: 256
         output_dim: 1024 # model_channels x 4
         num_layers: 6
@@ -56,9 +56,9 @@ data:
   type: 'Fire'
   parameters:
     filter_mode: 'LostGAN'
-    image_size: 128
+    image_size: 256
     layout_length: 4
-    num_classes_for_layout_object: 5
+    num_classes_for_layout_object: 4
     mask_size_for_layout_object: 32
     loader_num_workers: 4
     root_dir: './datasets/Fire_nonfire_rgbnir_dataset'
@@ -90,7 +90,7 @@ data:
       nir_image_dir: 'images/val/nir'
       max_num_samples: 10240
       specific_image_ids: [ ]
-      shuffle: False
+      shuffle: True
       batch_size: 1
       left_right_flip: False
       use_MinIoURandomCrop: False
@@ -134,7 +134,7 @@ sample:
   use_fp16: True
   log_root: './samples/Fire_256x256/LayoutDiffusion_large'
   sample_suffix: 'model1150000'
-  pretrained_model_path: './log/Fire_256x256/LayoutDiffusion_large/model0050000_20261022_env1.pt' #'./pretrained_models/COCO-stuff_256x256_LayoutDiffusion_large_ema_1150000.pt'
+  pretrained_model_path: './log/Fire_256x256/LayoutDiffusion_large/model0450000_env1_20260223.pt' #'./pretrained_models/COCO-stuff_256x256_LayoutDiffusion_large_ema_1150000.pt'
   classifier_free: True
   classifier_free_scale: 1.0
   sample_times: 1

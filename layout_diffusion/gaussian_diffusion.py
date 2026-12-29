@@ -240,12 +240,12 @@ class GaussianDiffusion:
 
         B, C = x.shape[:2]
         assert t.shape == (B,)
-        model_output, attn_soft_masks, extra_outputs = model(x, t, **model_kwargs)
+        model_output, attn_masks, extra_outputs = model(x, t, **model_kwargs)
 
         #New: add soft masks
         results.update({
             'extra_outputs': extra_outputs,
-            "attn_soft_masks": attn_soft_masks
+            "attn_masks": attn_masks
         })
 
         if self.model_var_type in ['LEARNED', 'LEARNED_RANGE']:
@@ -605,7 +605,7 @@ class GaussianDiffusion:
             (t != 0).float().view(-1, *([1] * (len(x.shape) - 1)))
         )  # no noise when t == 0
         sample = mean_pred + nonzero_mask * sigma * noise
-        return {"sample": sample, "pred_xstart": out["pred_xstart"], "attn_soft_masks": out["attn_soft_masks"]}
+        return {"sample": sample, "pred_xstart": out["pred_xstart"], "attn_masks": out["attn_masks"]}
 
     def ddim_reverse_sample(
             self,
@@ -723,6 +723,7 @@ class GaussianDiffusion:
 
         fixed_bbox_hard_mask = model_kwargs.get('bbox_hard_mask')
         tmp_seg_mask = {}
+        tmp_attn_soft_masks = {}
 
         for i in indices:
             t = th.tensor([i] * shape[0], device=device)
@@ -744,15 +745,17 @@ class GaussianDiffusion:
                 )
 
                 #New: refining mask only for fire now (fix later)
-                attn_soft_masks = out['attn_soft_masks']
-                attn_hard_mask = torch.argmax(attn_soft_masks[:,0:2], dim=1, keepdim=True)
+                attn_soft_mask, attn_hard_mask = out['attn_masks']
+                # attn_hard_mask = torch.argmax(attn_soft_masks[:,0:2], dim=1, keepdim=True)
                 # attn_hard_mask = torch.argmax(torch.concatenate([attn_soft_masks[:,1:2],attn_soft_masks[:,0:1]], dim=1), dim=1, keepdim=True)
                 model_kwargs['bbox_hard_mask'] = fixed_bbox_hard_mask #* attn_hard_mask
 
                 if t%100==0:
                     tmp_seg_mask['seg_hard_mask{}'.format(int(t[0]))] = fixed_bbox_hard_mask * attn_hard_mask
+                    tmp_attn_soft_masks['attn_soft_masks{}'.format(int(t[0]))] = attn_soft_mask
 
                 out['seg_hard_mask'] = tmp_seg_mask
+                out['attn_soft_masks'] = attn_soft_mask
                 yield out
                 img = out["sample"]
 
@@ -807,6 +810,7 @@ class GaussianDiffusion:
 
         if noise is None:
             noise = th.randn_like(x_start)
+        x_t = self.q_sample(x_start, t, noise=noise)        #
 
         rgb_bkg_t = self.q_sample(x_start[:,0:3], t, noise=noise[:,0:3])  # get noise of background image at timestep t
         model_kwargs['rgb_bkg_t'] = rgb_bkg_t
@@ -815,8 +819,6 @@ class GaussianDiffusion:
         mask = model_kwargs.get('bbox_hard_mask')
 
         step = model_kwargs.get('step')
-
-        x_t = self.q_sample(x_start, t, noise=noise)        #forward diffusion: compute x_t from x_start and noise
 
         #fix Gradient Magnitude Imbalance by computing rgb_weight
         rgb_weight = torch.nan_to_num((mask.shape[2]*mask.shape[3])/torch.sum(mask, dim=[1,2,3]), posinf=0.0, neginf=0.0)
@@ -841,37 +843,34 @@ class GaussianDiffusion:
         if "RESCALED_MSE" in self.loss_type:
             terms["mse_rgb"] = mean_flat(((noise[:,0:3] - model_output[:,0:3])*(mask))**2)*rgb_weight 
             terms["mse_nir"] = mean_flat((noise[:,3:4] - model_output[:,3:4])**2)
-            terms["mse"] = terms["mse_rgb"] + terms["mse_nir"]*3*nir_flag if step > 10000 else terms["mse_rgb"] + terms["mse_nir"]*0
+            terms["mse"] = terms["mse_rgb"] + terms["mse_nir"]*nir_flag if step > 10000 else terms["mse_rgb"] + terms["mse_nir"]*0
 
 
             # #mse loss for rgb and nir separately
-            # terms["mse_rgb"] = mean_flat(((noise[:,0:3] - model_output[:,0:3]) * mask)**2) * rgb_weight #+ mean_flat(((noise[:,0:3] - model_output[:,0:3]) * (1-mask))**2)*0.1  #change
-            # terms["mse_nir"] = mean_flat(((noise[:,3:4] - model_output[:,3:4]))**2) #only calculate loss when nir exists
-            # terms["mse"] = terms["mse_rgb"] + terms["mse_nir"]*3*nir_flag if step > 10000 else terms["mse_rgb"] + terms["mse_nir"]*3*0
+            # terms["mse_rgb"] = mean_flat(((noise[:,0:3] - model_output[:,0:3]) * mask)**2) * rgb_weight   #change
+            # terms["mse_nir"] = mean_flat(((noise[:,3:4] - model_output[:,3:4]))**2) * nir_flag #only calculate loss when nir exists
+            # terms["mse"] = terms["mse_rgb"] + terms["mse_nir"]
 
-            # # mask = model_kwargs['mask']
-            # # terms["mse"] = mean_flat(((noise - model_output))**2)#*mask) ** 2)               #change: mse_loss for only noise foreground
+            # bbox_hard_mask = model_kwargs['bbox_hard_mask']
+            # terms["mse"] = mean_flat(((noise - model_output))**2)#*bbox_hard_mask) ** 2)               #change: mse_loss for only noise foreground
 
-            # # terms["mse_bkg"] = mean_flat(((0 - model_output)*(1-mask)) ** 2) * 1 / 1000       #change: add loss for bkg_noise to be 0 (bkg unchanged)
-            
-
+            # terms["mse_bkg"] = mean_flat(((0 - model_output)*(1-bbox_hard_mask)) ** 2) * 1 / 1000       #change: add loss for bkg_noise to be 0 (bkg unchanged)
             # 2. VB: Learn the variance using the variational bound, but don't let
             # it affect our mean prediction.
             # Divide by 1000 for equivalence with initial implementation.
             # Without a factor of 1/1000, the VB term hurts the MSE term.
-            
-            #VB loss:
-            frozen_out_rgb = [th.cat([model_output[:,0:3].detach(), model_var_values[:,0:3]], dim=1), [], []]
-            frozen_out_nir = [th.cat([model_output[:,3:4].detach(), model_var_values[:,3:4]], dim=1), [], []]
+            frozen_out_rgb = [th.cat([model_output[:,0:3].detach(), model_var_values[:,0:3]], dim=1), []]
+            frozen_out_nir = [th.cat([model_output[:,3:4].detach(), model_var_values[:,3:4]], dim=1), []]
             
             terms["vb_rgb"] = self._vb_terms_bpd(
                 model=lambda *args, r=frozen_out_rgb: r,
                 x_start=x_start[:,0:3],        
-                x_t=x_t[:,0:3],                            #change: x_t is combined by x_start + noise
+                x_t=x_t[:,0:3]*mask+(1-mask)*x_start[:,0:3],                            #change: x_t is combined by x_start + noise
                 t=t,
                 clip_denoised=False,
-            )["output"] 
-            
+                mask=mask,
+                weight=rgb_weight,
+            )["output"]
             terms["vb_nir"] = self._vb_terms_bpd(
                 model=lambda *args, r=frozen_out_nir: r,
                 x_start=x_start[:,3:4],        
@@ -884,11 +883,11 @@ class GaussianDiffusion:
             # terms["vb"] = self._vb_terms_bpd(
             #     model=lambda *args, r=frozen_out: r,
             #     x_start=x_start,        
-            #     x_t=x_t*mask + x_start*(1-mask),                            #change: x_t is combined by x_start + noise
+            #     x_t=x_t*bbox_hard_mask + x_start*(1-bbox_hard_mask),                            #change: x_t is combined by x_start + noise
             #     t=t,
             #     clip_denoised=False,
             # )["output"]
-            vb_loss = terms['vb_rgb'] + terms['vb_nir']*3*nir_flag if step > 10000 else terms['vb_rgb'] + terms['vb_nir']*0
+            vb_loss = terms['vb_rgb'] + terms['vb_nir']*nir_flag if step > 10000 else terms['vb_rgb'] + terms['vb_nir']*0
             terms["vb"] = (vb_loss) * self.num_timesteps / 1000.0
 
             terms["loss"] = terms["loss"] + terms["mse"] + terms["vb"] #+ terms['mse_bkg']

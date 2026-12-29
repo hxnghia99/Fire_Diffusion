@@ -13,7 +13,7 @@ import cv2
 import colorsys
 
 from layout_diffusion.layout_diffusion_unet import build_model
-from layout_diffusion.util import fix_seed
+from layout_diffusion.util import fix_seed, refine_binary_fire_mask
 from layout_diffusion.dataset.data_loader import build_loaders
 from scripts.get_gradio_demo import get_demo
 from layout_diffusion.dataset.util import image_unnormalize_batch
@@ -58,10 +58,10 @@ def draw_layout(label, bbox, size, input_img=None, D_class_score=None, topleft_n
     
     for i in range(len(bbox)):
         label_color = rand_text_colors[object_name_to_idx[label[i]]]
-        if num_classes < 5:
-            if label[i] == 1:
+        if num_classes < 10:
+            if label[i] == 'fire':
                 label_color = (255, 0, 0)
-            elif label[i] == 2:
+            elif label[i] == 'smoke':
                 label_color = (0, 0, 255)
             else:
                 label_color = (0, 255, 0)
@@ -129,7 +129,7 @@ def main():
 
     #diffusion
     print("creating diffusion...")
-    diffusion = build_diffusion(cfg)
+    diffusion = build_diffusion(cfg, timestep_respacing=[50])
 
     #dataloader
     test_loader = build_loaders(cfg, mode='val')
@@ -150,12 +150,18 @@ def main():
         cond = {k:v.cuda() for k,v in cond.items() if k in model.layout_encoder.used_condition_types}
         noise = torch.randn_like(batch).cuda()
 
+        fire_bbox_hard_mask = cond['fire_bbox_hard_mask'][0]
+
         bbox = cond['obj_bbox'][0].cpu()[1]
-        if (bbox[3]-bbox[1])*(bbox[2]-bbox[0]) < 0.1:
+        if (bbox[3]-bbox[1])*(bbox[2]-bbox[0]) < 0.02 or (bbox[3]-bbox[1])*(bbox[2]-bbox[0]) > 0.75:
             continue
-
-        # cond['rgb_frg_mix_ratio'] = torch.tensor(0.05).cuda()
-
+        
+        # obj_class = cond['obj_class'][0].cpu().numpy()
+        # if not (obj_class[1] == 1 and obj_class[2] == 1):
+        #     continue
+        # cond['obj_class'][0,2] = torch.tensor(1).cuda()
+        # cond['obj_bbox'][0,2] = torch.tensor([0.6, 0.7, 0.8, 0.9]).cuda()
+        
         rgbnir_pred_data = diffusion.ddim_sample_loop(
             model,
             shape=(batch.shape[0], batch.shape[1], batch.shape[2], batch.shape[3]),
@@ -165,33 +171,62 @@ def main():
             progress=True,
         )
 
-        nir_exist_flag = True
-
         mask = cond['bbox_soft_mask']
-        if nir_exist_flag:
-            rgbnir_pred_data[0]['sample'] = torch.concat([rgbnir_pred_data[0]['sample'][:,0:3]*mask+cond['bkg_image']*(1-mask), rgbnir_pred_data[0]['sample'][:,3:4]], dim=1)
-        else:
-            rgbnir_pred_data[0]['sample'] = rgbnir_pred_data[0]['sample'][:,0:3]*mask+cond['bkg_image']*(1-mask)
+        bbox_hard_mask = cond['bbox_hard_mask']
+        rgbnir_pred_data[0]['sample'] = torch.concat([rgbnir_pred_data[0]['sample'][:,0:3]*mask+cond['bkg_image']*(1-mask), rgbnir_pred_data[0]['sample'][:,3:4]], dim=1)
 
         rgb_pred_data = rgbnir_pred_data[0]['sample'][:,0:3]
         fake_rgb_fire_img = np.array(rgb_pred_data[0].cpu().permute(1,2,0) * 127.5 + 127.5, dtype=np.uint8)
-
-        if nir_exist_flag:
-            nir_pred_data = rgbnir_pred_data[0]['sample'][:,3:4]
-            fake_nir_fire_img = np.array(nir_pred_data[0].cpu().permute(1,2,0) * 127.5 + 127.5, dtype=np.uint8)
-
-        # seg_hard_mask = (fake_nir_fire_img>100).astype(np.uint8)
-        # cv2.imwrite("./outputs/images/{}_seg_mask.png".format(i),seg_hard_mask)
-
-        for t in range(0,99, 100):
-            seg_hard_mask = np.array(rgbnir_pred_data[0]['seg_hard_mask']['seg_hard_mask{}'.format(t)][0].cpu().permute(1,2,0) * 255, dtype=np.uint8)
-            seg_hard_mask = np.repeat(seg_hard_mask, repeats=3, axis=2)
-            cv2.imwrite("./outputs/images/{}_seg_mask{}.png".format(i,t),seg_hard_mask)
-
+        
+        nir_pred_data = rgbnir_pred_data[0]['sample'][:,3:4]
+        fake_nir_fire_img = np.array(nir_pred_data[0].cpu().permute(1,2,0) * 127.5 + 127.5, dtype=np.uint8)
+        fake_nir_ratio = 80.24/fake_nir_fire_img.mean()
+        fake_nir_fire_img = fake_nir_fire_img*fake_nir_ratio if fake_nir_fire_img.mean() < 80.24 else fake_nir_fire_img
+        if fake_nir_fire_img.max() > 255:
+            fake_nir_fire_img = fake_nir_fire_img * (255/fake_nir_fire_img.max())
+        fake_nir_fire_img = np.clip(fake_nir_fire_img, 0, 255).astype(np.uint8)
+        
         cv2.imwrite("./outputs/images/{}_fake_rgb_fire_img.png".format(i),fake_rgb_fire_img)# cv2.cvtColor(fake_rgb_fire_img, cv2.COLOR_RGB2BGR))
-        if nir_exist_flag:
-            cv2.imwrite("./outputs/images/{}_fake_nir_fire_img.png".format(i),fake_nir_fire_img)# cv2.cvtColor(fake_nir_fire_img, cv2.COLOR_RGB2BGR))
+        cv2.imwrite("./outputs/images/{}_fake_nir_fire_img.png".format(i),fake_nir_fire_img)# cv2.cvtColor(fake_nir_fire_img, cv2.COLOR_RGB2BGR))
 
+        
+        #mask from attn_soft_mask and argmax()
+        for t in range(0,99, 100):
+                    seg_hard_mask = np.array(rgbnir_pred_data[0]['seg_hard_mask']['seg_hard_mask{}'.format(t)][0].cpu().permute(1,2,0) * 255, dtype=np.uint8)
+                    seg_hard_mask = np.repeat(seg_hard_mask, repeats=3, axis=2)
+                    cv2.imwrite("./outputs/images/{}_seg_mask_only_attn.png".format(i),seg_hard_mask)
+
+        
+        #mask from attn_soft_mask + nir_scaling
+        attn_soft_masks = rgbnir_pred_data[0]['attn_soft_masks']
+        fire_heatmap = (attn_soft_masks[:,1:2]).cpu().numpy().astype(np.float32)
+        fire_heatmap = cv2.normalize(fire_heatmap, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        fire_heatmap = cv2.applyColorMap(fire_heatmap[0,0], cv2.COLORMAP_JET)
+        fire_heatmap = cv2.cvtColor(fire_heatmap, cv2.COLOR_BGR2RGB)
+        alpha = 0.6
+        overlay_fake_rgb_fire_img = cv2.addWeighted(fake_rgb_fire_img, 1 - alpha, fire_heatmap, alpha, 0)
+        cv2.imwrite("./outputs/images/{}_heatmap_overlay_fake_rgb.png".format(i),overlay_fake_rgb_fire_img)
+
+
+        nir_scaled = nir_pred_data*0.5+0.5
+        nir_scaled = (nir_scaled - nir_scaled.min()) / (nir_scaled.max() - nir_scaled.min() + 1e-8)
+        attn_soft_mask = torch.concat([attn_soft_masks[:,0:1]*(1-nir_scaled)*1.75, attn_soft_masks[:,1:2]*nir_scaled], dim=1)
+        attn_hard_mask = torch.argmax(attn_soft_mask,dim=1, keepdim=True) * bbox_hard_mask  #[batch,1,H,W]
+        attn_soft_mask_2 = torch.concat([attn_soft_masks[:,0:1]*(1-nir_scaled)*1.75, attn_soft_masks[:,2:3]*nir_scaled], dim=1)
+        attn_soft_mask_2 = torch.argmax(attn_soft_mask_2,dim=1, keepdim=True) * bbox_hard_mask  #[batch,1,H,W]
+        attn_soft_mask = attn_soft_mask + attn_soft_mask_2
+    
+        seg_hard_mask = np.array(attn_hard_mask[0].cpu().permute(1,2,0) * 255, dtype=np.uint8)
+        seg_hard_mask = np.repeat(seg_hard_mask, repeats=3, axis=2)
+        cv2.imwrite("./outputs/images/{}_seg_mask_unrefined.png".format(i),seg_hard_mask)
+
+        #mask from attn_soft_mask + nir_scaling + rgb_refinement
+        attn_hard_mask = refine_binary_fire_mask(fire_mask=attn_hard_mask.cpu().numpy(), rgb_image=rgb_pred_data.cpu().numpy()) * bbox_hard_mask.cpu()
+        seg_hard_mask = np.array(attn_hard_mask[0].cpu().permute(1,2,0) * 255, dtype=np.uint8)
+        seg_hard_mask = np.repeat(seg_hard_mask, repeats=3, axis=2)
+        cv2.imwrite("./outputs/images/{}_seg_mask_refined.png".format(i),seg_hard_mask)
+
+        
         real_rgb_image = np.array(batch[0,0:3].cpu().permute(1,2,0) * 127.5 + 127.5, dtype=np.uint8)
         real_nir_image = np.array(nir_images.cpu().permute(1,2,0) * 127.5 + 127.5, dtype=np.uint8)
         cv2.imwrite("./outputs/images/{}_real_rgb_img.png".format(i),real_rgb_image)# cv2.cvtColor(real_rgb_image, cv2.COLOR_RGB2BGR))

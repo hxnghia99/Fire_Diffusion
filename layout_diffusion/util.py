@@ -7,6 +7,7 @@ import random
 
 import cv2
 import colorsys
+from typing import Union
 
 
 def get_obj_from_str(string, reload=False):
@@ -112,3 +113,31 @@ def draw_layout(label, bbox, size, input_img=None, D_class_score=None, topleft_n
         cv2.putText(temp_img,"| "+topleft_name, (int(size[0]/2)+25, size[1]+50 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255,255,255), 1)
 
     return temp_img.astype(np.uint8)
+
+
+
+def refine_binary_fire_mask(
+    fire_mask: np.ndarray,
+    rgb_image: np.ndarray,
+    iterations: int = 1,
+    diameter: int = 21,
+    sigma_color: float = 0.12,
+    sigma_space: float = 15.0,
+) -> np.ndarray:
+    assert fire_mask.shape[2:] == rgb_image.shape[2:], f"fire_mask {fire_mask.shape[2:]} must match rgb_image spatial size {rgb_image.shape[2:]}"
+
+    rgb_image = rgb_image[0].transpose(1, 2, 0)  # Convert to HWC format
+    rgb_image = (rgb_image + 1.0) * 127.5
+    rgb_image = np.clip(np.round(rgb_image), 0, 255).astype(np.uint8)       #scale to 0-255
+    
+    fire_mask = fire_mask[0,0]
+
+    soft = fire_mask.astype(np.float32)
+    if soft.max() > 1.0:
+        soft = soft / 255.0
+
+    for _ in range(iterations):
+        soft = cv2.ximgproc.jointBilateralFilter(joint=rgb_image.astype(np.float32), src=soft, d=diameter,sigmaColor=sigma_color * 255.0, sigmaSpace=sigma_space,)
+        soft = (soft > 0.5).astype(np.float32)
+
+    return torch.unsqueeze(torch.unsqueeze(torch.tensor(soft) > 0.5, dim=0),dim=1)
